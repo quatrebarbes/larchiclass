@@ -280,21 +280,26 @@ class CallAnalyzer extends NodeVisitorAbstract
     }
 
     /**
-     * For each child class C extending P:
-     * if P defines a method M that C does not override,
-     * register C::M as a "caller" of P::M in the callIndex.
+     * For each class C in the hierarchy, for every method M that C does not
+     * override, find the nearest ancestor that actually defines M and register
+     * C::M as a synthetic caller of that ancestor's M in the callIndex.
+     *
+     * A single-level look at the direct parent misses cases like A → B → C
+     * where A defines M and neither B nor C override it: C::M would never be
+     * linked to A::M because methodIndex[B] does not contain M.
      */
     private function injectInheritanceLinks(): void
     {
-        foreach ($this->parentIndex as $child => $parent) {
-            $childMethods  = $this->methodIndex[$child]  ?? [];
-            $parentMethods = $this->methodIndex[$parent] ?? [];
+        foreach ($this->parentIndex as $child => $_) {
+            $childMethods = $this->methodIndex[$child] ?? [];
 
-            $inheritedMethods = array_diff($parentMethods, $childMethods);
+            foreach ($this->collectInheritedMethods($child) as $method => $definingClass) {
+                if (in_array($method, $childMethods, true)) {
+                    continue;
+                }
 
-            foreach ($inheritedMethods as $method) {
-                $callee = $parent . '::' . $method;
-                $caller = $child  . '::' . $method;
+                $callee = $definingClass . '::' . $method;
+                $caller = $child . '::' . $method;
 
                 if (!in_array($caller, $this->callIndex[$callee] ?? [], true)) {
                     $this->callIndex[$callee][] = $caller;
@@ -307,6 +312,33 @@ class CallAnalyzer extends NodeVisitorAbstract
                 }
             }
         }
+    }
+
+    /**
+     * Walks the ancestor chain of $fqcn and returns, for each method defined
+     * somewhere in that chain, the nearest ancestor that explicitly declares it.
+     *
+     * Example: A defines foo, B extends A without override, C extends B without
+     * override → collectInheritedMethods(C) returns ['foo' => 'A'].
+     * If B had overridden foo, it would return ['foo' => 'B'].
+     *
+     * @return array<string, string>  methodName => definingFQCN
+     */
+    private function collectInheritedMethods(string $fqcn): array
+    {
+        $defined  = [];
+        $ancestor = $this->parentIndex[$fqcn] ?? null;
+
+        while ($ancestor !== null) {
+            foreach ($this->methodIndex[$ancestor] ?? [] as $method) {
+                if (!isset($defined[$method])) {
+                    $defined[$method] = $ancestor;
+                }
+            }
+            $ancestor = $this->parentIndex[$ancestor] ?? null;
+        }
+
+        return $defined;
     }
 
     // -- Pass 1b: routes and commands --------------------------------------
