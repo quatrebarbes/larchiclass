@@ -154,12 +154,13 @@ class GitSourceReader extends SourceReader
     {
         $error = '';
         $stderr = tmpfile(); // a file, not a pipe: no deadlock when both outputs are large
-        $process = proc_open(
+        $process = @proc_open(
             ['git', '-C', $this->root, ...$args],
             [1 => ['pipe', 'w'], 2 => $stderr],
             $pipes,
         );
         if (!is_resource($process)) {
+            $error = 'git not found';
             return null;
         }
         $output = stream_get_contents($pipes[1]);
