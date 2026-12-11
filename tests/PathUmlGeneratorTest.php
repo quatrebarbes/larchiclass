@@ -280,12 +280,27 @@ class PathUmlGeneratorTest extends TestCase
         $this->assertStringContainsString('BackgroundColor<<CLI>>', $output);
     }
 
-    public function test_groups_by_namespace_with_slashes_then_class(): void
+    public function test_shared_namespaces_become_one_level_and_chains_merge(): void
     {
-        $output = PathUmlGenerator::from([['HTTP::GET /x', 'App\Http\Ctrl::index', 'App\Domain\Svc::run']])->render();
+        $output = PathUmlGenerator::from([
+            ['HTTP::GET /x', 'App\Http\Controllers\Ctrl::index', 'App\Domain\Svc::run'],
+        ])->render();
 
-        $this->assertStringContainsString("package \"App/Http\" {\n  package \"Ctrl\" {\n    rectangle \"index\"", $output);
-        $this->assertStringContainsString("package \"HTTP\" {\n  rectangle \"GET /x\"", $output);
+        $this->assertStringContainsString(implode("\n", [
+            'package "App" {',
+            '  package "Http/Controllers" {',
+            '    package "Ctrl" {',
+            '      rectangle "index" as App_Http_Controllers_Ctrl_index',
+            '    }',
+            '  }',
+            '  package "Domain" {',
+            '    package "Svc" {',
+            '      rectangle "run" as App_Domain_Svc_run',
+            '    }',
+            '  }',
+            '}',
+        ]), $output);
+        $this->assertStringContainsString("package \"HTTP\" {\n  rectangle \"GET /x\" as HTTP_HTTPGETx<<HTTP>>\n}", $output);
         $this->assertStringContainsString('set separator none', $output);
     }
 
