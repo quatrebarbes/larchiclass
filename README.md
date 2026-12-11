@@ -2,7 +2,7 @@
 
 Some architecture-related commands for Laravel developers
 
-**PHP 8.1+** · **Laravel 10 / 11** · install as `--dev`
+**PHP 8.1+** · **Laravel 10 – 13** · install as `--dev`
 
 Generate PlantUML class diagrams from your Laravel namespaces.
 
