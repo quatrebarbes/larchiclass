@@ -22,42 +22,9 @@ use ReflectionMethod;
  */
 class EloquentRelationshipExtractor
 {
-    /**
-     * Maps Eloquent relation return-type short names → canonical kind label.
-     */
-    protected const RETURN_TYPE_MAP = [
-        // hasOne / hasMany
-        'HasOne'           => 'hasOne',
-        'HasMany'          => 'hasMany',
-        // belongsTo / belongsToMany
-        'BelongsTo'        => 'belongsTo',
-        'BelongsToMany'    => 'belongsToMany',
-        // through
-        'HasOneThrough'    => 'hasOneThrough',
-        'HasManyThrough'   => 'hasManyThrough',
-        // morph
-        'MorphOne'         => 'morphOne',
-        'MorphMany'        => 'morphMany',
-        'MorphTo'          => 'morphTo',
-        'MorphToMany'      => 'morphToMany',
-        'MorphedByMany'    => 'morphedByMany',
-    ];
-
-    /**
-     * Maps $this->xxx() call names → canonical kind label (body-scan fallback).
-     */
-    protected const BODY_CALL_MAP = [
-        'hasOne'         => 'hasOne',
-        'hasMany'        => 'hasMany',
-        'belongsTo'      => 'belongsTo',
-        'belongsToMany'  => 'belongsToMany',
-        'hasOneThrough'  => 'hasOneThrough',
-        'hasManyThrough' => 'hasManyThrough',
-        'morphOne'       => 'morphOne',
-        'morphMany'      => 'morphMany',
-        'morphTo'        => 'morphTo',
-        'morphToMany'    => 'morphToMany',
-        'morphedByMany'  => 'morphedByMany',
+    protected const KINDS = [
+        'hasOne', 'hasMany', 'belongsTo', 'belongsToMany', 'hasOneThrough', 'hasManyThrough',
+        'morphOne', 'morphMany', 'morphTo', 'morphToMany', 'morphedByMany',
     ];
 
     /**
@@ -81,8 +48,7 @@ class EloquentRelationshipExtractor
                 continue;
             }
 
-            $relationship = $this->detectByReturnType($method, $ref)
-                         ?? $this->detectByBodyScan($method, $ref);
+            $relationship = $this->detect($method, $ref);
 
             if ($relationship !== null) {
                 $relationships[] = $relationship;
@@ -92,107 +58,51 @@ class EloquentRelationshipExtractor
         return $relationships;
     }
 
-    // -----------------------------------------------------------------------
-    // Strategy 1 - return type hint
-    // -----------------------------------------------------------------------
-
-    protected function detectByReturnType(ReflectionMethod $method, ReflectionClass $classRef): ?array
+    protected function detect(ReflectionMethod $method, ReflectionClass $classRef): ?array
     {
-        $returnType = $method->getReturnType();
-        if ($returnType === null) {
+        $kind = $this->kindFromReturnType($method) ?? $this->kindFromBody($method);
+        if ($kind === null) {
             return null;
         }
 
-        // Handle union types - pick the first named type that matches
-        $typeNames = [];
-        if ($returnType instanceof \ReflectionUnionType) {
-            foreach ($returnType->getTypes() as $t) {
-                $typeNames[] = $t->getName();
-            }
-        } elseif ($returnType instanceof \ReflectionNamedType) {
-            $typeNames[] = $returnType->getName();
-        }
+        // morphTo has no statically known related model
+        $related = $kind === 'morphTo'
+            ? ['short' => '*', 'fqcn' => null]
+            : $this->extractRelatedFromBody($method, $classRef);
 
-        foreach ($typeNames as $typeName) {
-            $shortType = $this->shortName($typeName);
-            if (! isset(self::RETURN_TYPE_MAP[$shortType])) {
-                continue;
-            }
-
-            $kind = self::RETURN_TYPE_MAP[$shortType];
-
-            // morphTo has no related model extractable from the return type
-            if ($kind === 'morphTo') {
-                return [
-                    'kind'        => $kind,
-                    'method'      => $method->getName(),
-                    'related'     => '*',
-                    'relatedFqcn' => null,
-                ];
-            }
-
-            // Try body scan to resolve related model even when return type confirms it's a relation
-            $related = $this->extractRelatedFromBody($method, $classRef);
-
-            if ($related === null) {
-                return null; // can't determine target - skip
-            }
-
-            return [
-                'kind'        => $kind,
-                'method'      => $method->getName(),
-                'related'     => $related['short'],
-                'relatedFqcn' => $related['fqcn'],
-            ];
-        }
-
-        return null;
-    }
-
-    // -----------------------------------------------------------------------
-    // Strategy 2 - method body scan
-    // -----------------------------------------------------------------------
-
-    protected function detectByBodyScan(ReflectionMethod $method, ReflectionClass $classRef): ?array
-    {
-        $body = $this->readMethodBody($method);
-        if ($body === null) {
-            return null;
-        }
-
-        $callPattern = implode('|', array_keys(self::BODY_CALL_MAP));
-
-        // Match: $this->hasMany(Foo::class, ...) or $this->hasMany('App\Models\Foo', ...)
-        if (! preg_match(
-            '/\$this\s*->\s*(' . $callPattern . ')\s*\(/',
-            $body,
-            $callMatch
-        )) {
-            return null;
-        }
-
-        $kind = self::BODY_CALL_MAP[$callMatch[1]];
-
-        if ($kind === 'morphTo') {
-            return [
-                'kind'        => $kind,
-                'method'      => $method->getName(),
-                'related'     => '*',
-                'relatedFqcn' => null,
-            ];
-        }
-
-        $related = $this->extractRelatedFromBody($method, $classRef);
-        if ($related === null) {
-            return null;
-        }
-
-        return [
+        return $related === null ? null : [
             'kind'        => $kind,
             'method'      => $method->getName(),
             'related'     => $related['short'],
             'relatedFqcn' => $related['fqcn'],
         ];
+    }
+
+    /** Strategy 1: return type hint (HasMany → hasMany), union types included. */
+    protected function kindFromReturnType(ReflectionMethod $method): ?string
+    {
+        $type  = $method->getReturnType();
+        $types = $type instanceof \ReflectionUnionType ? $type->getTypes() : [$type];
+
+        foreach ($types as $t) {
+            if ($t instanceof \ReflectionNamedType) {
+                $kind = lcfirst($this->shortName($t->getName()));
+                if (in_array($kind, self::KINDS, true)) {
+                    return $kind;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /** Strategy 2: body scan for $this->hasMany(...) and friends. */
+    protected function kindFromBody(ReflectionMethod $method): ?string
+    {
+        $body = $this->readMethodBody($method);
+        $pattern = '/\$this\s*->\s*(' . implode('|', self::KINDS) . ')\s*\(/';
+
+        return $body !== null && preg_match($pattern, $body, $m) ? $m[1] : null;
     }
 
     // -----------------------------------------------------------------------

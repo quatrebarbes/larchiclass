@@ -11,6 +11,10 @@ use ReflectionUnionType;
 
 class ClassAnalyzer
 {
+    public function __construct(
+        protected EloquentRelationshipExtractor $relationshipExtractor = new EloquentRelationshipExtractor(),
+    ) {}
+
     /**
      * Discover all FQCNs in a given namespace by scanning Composer's classmap,
      * with a filesystem fallback (PSR-4 convention).
@@ -50,11 +54,7 @@ class ClassAnalyzer
             $traits,
         ));
 
-        $relations = [];
-        if ($isEloquentModel) {
-            $eloquentRelationshipExtractor = new EloquentRelationshipExtractor();
-            $relations = $eloquentRelationshipExtractor->extract($fqcn);
-        }
+        $relations = $isEloquentModel ? $this->relationshipExtractor->extract($fqcn) : [];
 
         return [
             'fqcn'         => $fqcn,
