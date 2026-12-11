@@ -7,6 +7,7 @@ use Quatrebarbes\Larchiclass\Analyzers\ClassAnalyzer;
 use Quatrebarbes\Larchiclass\Analyzers\EloquentRelationshipExtractor;
 use Quatrebarbes\Larchiclass\Commands\LarchiCallerCommand;
 use Quatrebarbes\Larchiclass\Commands\LarchiClassCommand;
+use Quatrebarbes\Larchiclass\Commands\LarchiDiffCommand;
 use Quatrebarbes\Larchiclass\Commands\LarchiModelCommand;
 use Quatrebarbes\Larchiclass\Generators\ClassUmlGenerator;
 
@@ -29,6 +30,7 @@ class LarchiServiceProvider extends ServiceProvider
             $this->commands([
                 LarchiCallerCommand::class,
                 LarchiClassCommand::class,
+                LarchiDiffCommand::class,
                 LarchiModelCommand::class,
             ]);
         }

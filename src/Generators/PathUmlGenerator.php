@@ -13,6 +13,9 @@ namespace Quatrebarbes\Larchiclass\Generators;
  *       ->withDispatchLinks($analyzer->dispatchLinks())
  *       ->withTarget('App\Service\Mailer::send')
  *       ->render();
+ *
+ * Diff mode (larchi:diff): withNodeStatuses() / withEdgeStatuses() color the
+ * created / updated / deleted methods and calls, and add a legend.
  */
 class PathUmlGenerator
 {
@@ -24,8 +27,20 @@ class PathUmlGenerator
     private array   $inheritedLinks = [];
     /** @var array<string, list<string>> supertype::method => [implementation::method] */
     private array   $dispatchLinks  = [];
+    private ?string $title          = null;
     /** @var array<string, string> node => original case, from CallAnalyzer::displayNames() */
     private array   $displayNames   = [];
+    /** @var array<string, string> node => created|updated|deleted */
+    private array   $nodeStatuses   = [];
+    /** @var array<string, string> "caller -> callee" => created|deleted|identical */
+    private array   $edgeStatuses   = [];
+
+    private const STATUS_COLORS = [
+        'created'   => '#2D9E4F',
+        'updated'   => '#3A86FF',
+        'deleted'   => '#E63946',
+        'identical' => '#6C757D',
+    ];
 
     /** @param list<list<string>> $paths */
     private function __construct(array $paths)
@@ -83,6 +98,29 @@ class PathUmlGenerator
         return $clone;
     }
 
+    public function withTitle(string $title): self
+    {
+        $clone        = clone $this;
+        $clone->title = trim(preg_replace('/\s+/', ' ', $title));
+        return $clone;
+    }
+
+    /** @param array<string, string> $statuses node => created|updated|deleted */
+    public function withNodeStatuses(array $statuses): self
+    {
+        $clone               = clone $this;
+        $clone->nodeStatuses = $statuses;
+        return $clone;
+    }
+
+    /** @param array<string, string> $statuses "caller -> callee" => created|deleted|identical */
+    public function withEdgeStatuses(array $statuses): self
+    {
+        $clone               = clone $this;
+        $clone->edgeStatuses = $statuses;
+        return $clone;
+    }
+
     // -- Rendering ---------------------------------------------------------
 
     public function render(): string
@@ -107,9 +145,19 @@ class PathUmlGenerator
             '    BorderColor<<HTTP>> #E99C16',
             '    BackgroundColor<<CLI>> #F9E3BE',
             '    BorderColor<<CLI>> #E99C16',
+            '    BackgroundColor<<created>> #D8F3DC',
+            '    BorderColor<<created>> ' . self::STATUS_COLORS['created'],
+            '    BackgroundColor<<updated>> #DDEBFF',
+            '    BorderColor<<updated>> ' . self::STATUS_COLORS['updated'],
+            '    BackgroundColor<<deleted>> #FFE0E3',
+            '    BorderColor<<deleted>> ' . self::STATUS_COLORS['deleted'],
             '}',
             '',
         ];
+
+        if ($this->title) {
+            array_splice($lines, 2, 0, ["title {$this->title}"]);
+        }
 
         // Collect all unique nodes
         $allNodes = [];
@@ -158,6 +206,13 @@ class PathUmlGenerator
         }
         array_push($lines, ...array_keys($edges));
 
+        if ($this->isDiff()) {
+            $c = self::STATUS_COLORS;
+            array_push($lines, '', 'legend right',
+                "  <color:{$c['created']}><b>created</b></color>   <color:{$c['updated']}><b>updated</b></color>   <color:{$c['deleted']}><b>deleted</b></color>   <color:{$c['identical']}><b>unchanged</b></color>",
+                'endlegend');
+        }
+
         $lines[] = '';
         $lines[] = '@enduml';
 
@@ -166,12 +221,30 @@ class PathUmlGenerator
 
     // -- Helpers -----------------------------------------------------------
 
+    private function isDiff(): bool
+    {
+        return $this->nodeStatuses !== [] || $this->edgeStatuses !== [];
+    }
+
     private function arrow(string $caller, string $callee): string
     {
+        $inherited = ($this->inheritedLinks[$caller] ?? null) === $callee;
+        $dispatch  = in_array($callee, $this->dispatchLinks[$caller] ?? [], true);
+
+        if (!$this->isDiff()) {
+            return match (true) {
+                $inherited => '-[dotted]-|>',
+                $dispatch  => '..>',
+                default    => '-->',
+            };
+        }
+
+        // Diff mode: every edge colored, or the default green would read as "created"
+        $color = self::STATUS_COLORS[$this->edgeStatuses["{$caller} -> {$callee}"] ?? 'identical'];
         return match (true) {
-            ($this->inheritedLinks[$caller] ?? null) === $callee         => '-[dotted]-|>',
-            in_array($callee, $this->dispatchLinks[$caller] ?? [], true) => '..>',
-            default                                                      => '-->',
+            $inherited => "-[{$color},dotted]-|>",
+            $dispatch  => ".[{$color}].>",
+            default    => "-[{$color}]->",
         };
     }
 
@@ -179,6 +252,9 @@ class PathUmlGenerator
     {
         if ($this->target !== null && strtolower(ltrim($node, '\\')) === $this->target) {
             return '<<target>>';
+        }
+        if (isset($this->nodeStatuses[$node])) {
+            return "<<{$this->nodeStatuses[$node]}>>";
         }
         if (str_starts_with($node, '[cycle]')) {
             return '<<inherited>>';

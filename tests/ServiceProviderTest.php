@@ -45,6 +45,11 @@ class ServiceProviderTest extends TestCase
         $this->assertArrayHasKey('larchi:caller', Artisan::all());
     }
 
+    public function test_larchi_diff_command_registered(): void
+    {
+        $this->assertArrayHasKey('larchi:diff', Artisan::all());
+    }
+
     public function test_larchi_class_command_registered(): void
     {
         $this->assertArrayHasKey('larchi:class', Artisan::all());

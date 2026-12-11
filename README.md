@@ -19,6 +19,7 @@ composer require quatrebarbes/larchiclass --dev
 | Command         | Description                                                                                                            |
 |-----------------|------------------------------------------------------------------------------------------------------------------------|
 | `larchi:caller` | Analyze all the function callers leading to a method & describe the flow into a diagram.                             |
+| `larchi:diff`   | Call paths impacted by the methods created, updated or deleted since a git ref (e.g. in a merge request).             |
 | `larchi:class`  | General-purpose diagram — classes, interfaces, traits, enums. Dependencies resolved from type hints.                   |
 | `larchi:model`  | Eloquent diagram — `$fillable`, `$casts`, `$hidden` properties and relationships (`hasMany`, `belongsTo`, `morphTo`…). |
 
@@ -35,6 +36,18 @@ php artisan larchi:caller "App\Domain\Billing::readInvoice" --output="docs/billi
 # Only calls typed exactly on the target's class (no interface / parent dispatch)
 php artisan larchi:caller "App\Domain\Billing::readInvoice" --no-polymorphism
 ```
+
+### Examples of using `larchi:diff`
+
+```bash
+# Working copy (uncommitted changes included) vs a branch, output: larchi-diff.puml
+php artisan larchi:diff --base=origin/main
+
+# Two refs, with a title (e.g. in a merge request pipeline)
+php artisan larchi:diff --base="$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head="$CI_COMMIT_SHA" --title="$CI_MERGE_REQUEST_TITLE"
+```
+
+> The base version is read straight from git (no checkout). In CI, fetch enough history for the base ref to exist (e.g. `GIT_DEPTH: 0`).
 
 ### Examples of using `larchi:class`
 
@@ -78,6 +91,13 @@ php artisan larchi:model --with-related --with-vendors
 - The complete chain of callers up to http routes & artisan commands
 - Inheritance at any depth (`-[dotted]-|>`): `extends` chains and traits
 - Polymorphic dispatch (`..>`): calls typed on an interface or a parent class that may land in the target at runtime (disable with `--no-polymorphism`)
+
+### `larchi:diff`
+
+- Methods created (green), updated (blue) or deleted (red); formatting and comment changes are ignored
+- Only `autoload` sources: `autoload-dev` (tests) is left out
+- Their call paths in both versions, as `larchi:caller` draws them, and the project methods they call directly
+- Calls colored the same way: new, removed, or unchanged (grey), checked against the whole call graph of the other version
 
 ### `larchi:class`
 
