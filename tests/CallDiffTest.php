@@ -120,7 +120,7 @@ class CallDiffTest extends TestCase
         $output = $this->repo->path . '/diff.puml';
 
         $this->assertSame(0, Artisan::call('larchi:diff', [
-            '--base' => $this->base, '--output' => $output, '--title' => "My MR\ntitle",
+            '--base' => $this->base, '--output' => $output, '--title' => "My MR\ntitle", '--format' => 'plantuml',
         ]));
 
         $uml = file_get_contents($output);
@@ -134,6 +134,47 @@ class CallDiffTest extends TestCase
         $this->assertStringContainsString('App_X_x -[#6C757D]-> App_A_a', $uml);
         $this->assertStringContainsString('legend right', $uml);
         $this->assertStringNotContainsString('SvcTest', $uml); // autoload-dev ignored
+    }
+
+    public function test_command_writes_mermaid_by_default(): void
+    {
+        $this->assertSame(0, Artisan::call('larchi:diff', ['--base' => $this->base, '--title' => 'My "MR"']));
+
+        $mermaid = file_get_contents('larchi-diff.mmd');
+        unlink('larchi-diff.mmd');
+        $this->assertStringStartsWith("---\ntitle: \"My \\\"MR\\\"\"\n---\nflowchart LR\n", $mermaid);
+        $this->assertStringContainsString('subgraph sg0["App"]', $mermaid);
+        $this->assertStringContainsString('n_App_Svc_target["target"]:::created', $mermaid);
+        $this->assertStringContainsString('n_App_Svc_old["old"]:::deleted', $mermaid);
+        $this->assertStringContainsString('n_App_A_a --> n_App_Svc_target', $mermaid);
+        $this->assertMatchesRegularExpression('/linkStyle [\d,]+ stroke:#2D9E4F/', $mermaid);
+        $this->assertMatchesRegularExpression('/linkStyle [\d,]+ stroke:#E63946/', $mermaid);
+        $this->assertStringContainsString('legend_created["created"]:::created', $mermaid);
+        $this->assertStringContainsString('style sg0 fill:#FAFAFA,stroke:#BBBBBB', $mermaid);
+        $this->assertStringContainsString('style legend fill:#FAFAFA,stroke:#BBBBBB', $mermaid);
+    }
+
+    public function test_svg_export_reports_a_missing_renderer(): void
+    {
+        // A PATH with git only: no mmdc
+        $bin = $this->repo->path . '/bin';
+        mkdir($bin);
+        symlink(trim(shell_exec('command -v git')), "{$bin}/git");
+        $path = getenv('PATH');
+        putenv("PATH={$bin}");
+        try {
+            $code = Artisan::call('larchi:diff', ['--base' => $this->base, '--output' => $this->repo->path . '/d.mmd', '--svg' => true]);
+        } finally {
+            putenv("PATH={$path}");
+        }
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('mmdc', Artisan::output());
+        $this->assertFileDoesNotExist($this->repo->path . '/d.svg');
+    }
+
+    public function test_unknown_format_is_rejected(): void
+    {
+        $this->assertSame(1, Artisan::call('larchi:diff', ['--base' => $this->base, '--format' => 'dot']));
     }
 
     public function test_empty_diff_still_writes_a_diagram(): void

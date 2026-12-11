@@ -40,13 +40,17 @@ php artisan larchi:caller "App\Domain\Billing::readInvoice" --no-polymorphism
 ### Examples of using `larchi:diff`
 
 ```bash
-# Working copy (uncommitted changes included) vs a branch, output: larchi-diff.puml
+# Working copy (uncommitted changes included) vs a branch, output: larchi-diff.mmd (Mermaid)
 php artisan larchi:diff --base=origin/main
+
+# PlantUML instead, and an SVG next to it (needs `plantuml`, or `mmdc` from @mermaid-js/mermaid-cli for Mermaid)
+php artisan larchi:diff --base=origin/main --format=plantuml --svg
 
 # Two refs, with a title (e.g. in a merge request pipeline)
 php artisan larchi:diff --base="$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head="$CI_COMMIT_SHA" --title="$CI_MERGE_REQUEST_TITLE"
 ```
 
+> Mermaid is rendered natively by GitLab and GitHub: post the `.mmd` content in a ` ```mermaid ` block of a merge request comment.
 > The base version is read straight from git (no checkout). In CI, fetch enough history for the base ref to exist (e.g. `GIT_DEPTH: 0`).
 
 ### Examples of using `larchi:class`
