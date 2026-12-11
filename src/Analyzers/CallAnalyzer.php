@@ -22,10 +22,12 @@ use PhpParser\ParserFactory;
  *    - methodIndex  : FQCN => [defined methods]
  *    - callIndex    : callee => [callers]   (explicit calls)
  *
- *  Between passes — injection of inheritance links:
- *    For each class C extending P, for each method M defined on P
- *    but NOT overridden by C, inject:
- *      callIndex[P::M] <- C::M   (synthetic inheritance link)
+ *  Between passes — injection of synthetic links:
+ *    - inheritance: C::M is a caller of P::M (or T::M) when C gets M from its
+ *      direct parent P (or a trait T) without overriding it.
+ *    - dispatch (polymorphism): S::M is a caller of C::M when C implements M
+ *      and S is a supertype of C (ancestor or interface) exposing M, since a
+ *      call typed S may land in C at runtime.
  *
  *  Pass 1b — route and Artisan command scan -> entryIndex:
  *    - routes/*.php    : Route::verb('/uri', [Ctrl::class, 'method'])
@@ -33,7 +35,7 @@ use PhpParser\ParserFactory;
  *                        Route::resource/apiResource('/uri', Ctrl::class)
  *    - commands        : classes extending Command, with $signature property
  *    Entry points are injected into callIndex as synthetic nodes
- *    "[HTTP GET /foo]" or "[CLI cmd:name]".
+ *    "HTTP::GET /foo" or "CLI::cmd:name".
  *
  *  Pass 2 — DFS from target, walking back through callIndex -> full paths.
  *
@@ -54,6 +56,7 @@ class CallAnalyzer extends NodeVisitorAbstract
     private readonly string $targetClass;
     private readonly string $targetMethod;
     private ?string $namespaceFilter = null;
+    private bool $polymorphism = true;
 
     // -- Visitor state (reset per file) ------------------------------------
 
@@ -66,6 +69,8 @@ class CallAnalyzer extends NodeVisitorAbstract
     private string  $currentCaller = '';
     /** @var array<string, string> varName => FQCN */
     private array   $varTypes      = [];
+    /** Saved [class, parent, caller, varTypes] of enclosing class-likes (anonymous classes nest). */
+    private array   $classStack    = [];
 
     // -- Global indexes ----------------------------------------------------
 
@@ -74,6 +79,18 @@ class CallAnalyzer extends NodeVisitorAbstract
      * @var array<string, string>
      */
     private array $parentIndex = [];
+
+    /**
+     * Implemented interfaces (classes, enums) / extended interfaces (interfaces).
+     * @var array<string, list<string>>
+     */
+    private array $interfaceIndex = [];
+
+    /**
+     * Used traits: FQCN => [trait FQCN, ...]
+     * @var array<string, list<string>>
+     */
+    private array $traitIndex = [];
 
     /**
      * Methods defined (= declared in the body) per class.
@@ -96,10 +113,19 @@ class CallAnalyzer extends NodeVisitorAbstract
     private array $callIndexMeta = [];
 
     /**
-     * Synthetic inheritance links: child::method => parent::method
+     * Synthetic inheritance links: child::method => parent::method (or trait::method)
      * @var array<string, string>
      */
     private array $inheritedLinks = [];
+
+    /**
+     * Synthetic dispatch links: supertype::method => [implementation::method, ...]
+     * @var array<string, list<string>>
+     */
+    private array $dispatchLinks = [];
+
+    /** @var array<string, list<string>> */
+    private array $supertypeCache = [];
 
     /**
      * HTTP/CLI entry points:
@@ -151,15 +177,24 @@ class CallAnalyzer extends NodeVisitorAbstract
 
     public function withinNamespace(string $prefix): self
     {
-        $this->namespaceFilter = ltrim($prefix, '\\');
-        return $this;
+        $clone = clone $this;
+        $clone->namespaceFilter = ltrim($prefix, '\\');
+        return $clone;
+    }
+
+    /** Ignore calls typed on a supertype (interface / parent) that may land in the target at runtime. */
+    public function withoutPolymorphism(): self
+    {
+        $clone = clone $this;
+        $clone->polymorphism = false;
+        return $clone;
     }
 
     // -- Public entry points -----------------------------------------------
 
     /**
      * Returns all complete call stacks leading to the target method.
-     * Root nodes may be "[HTTP GET /foo]" or "[CLI cmd:name]".
+     * Root nodes may be "HTTP::GET /foo" or "CLI::cmd:name".
      * Each path is ordered from root to target.
      *
      * @return list<list<string>>
@@ -171,11 +206,7 @@ class CallAnalyzer extends NodeVisitorAbstract
         $target = $this->targetClass . '::' . $this->targetMethod;
         $paths  = [];
 
-        $this->dfs($target, [$target], [], $paths);
-
-        foreach ($paths as &$path) {
-            $path = array_reverse($path);
-        }
+        $this->dfs($target, [$target], [$target => true], null, $paths);
 
         return $paths;
     }
@@ -215,9 +246,22 @@ class CallAnalyzer extends NodeVisitorAbstract
     }
 
     /**
+     * Returns the synthetic dispatch links injected into the index.
+     * Key   = supertype::method (interface or ancestor the call is typed on)
+     * Value = implementation::methods it may dispatch to
+     *
+     * @return array<string, list<string>>
+     */
+    public function dispatchLinks(): array
+    {
+        $this->buildIndex();
+        return $this->dispatchLinks;
+    }
+
+    /**
      * Returns the HTTP/CLI entry points that lead to the target method.
      * Walks all call stacks and collects labels of root nodes
-     * of type "[HTTP ...]" or "[CLI ...]".
+     * of type "HTTP::..." or "CLI::...".
      *
      * @return list<string>  e.g. ["HTTP POST /api/users", "CLI users:import"]
      */
@@ -227,10 +271,9 @@ class CallAnalyzer extends NodeVisitorAbstract
         $results = [];
 
         foreach ($paths as $path) {
-            $root = $path[0];
-            // Synthetic route/command nodes are enclosed in square brackets
-            if (str_starts_with($root, '[') && str_ends_with($root, ']')) {
-                $results[] = trim($root, '[]');
+            // Synthetic route/command nodes: "HTTP::GET /foo" → "HTTP GET /foo"
+            if (preg_match('/^(HTTP|CLI)::(.+)$/', $path[0], $m)) {
+                $results[] = "{$m[1]} {$m[2]}";
             }
         }
 
@@ -280,65 +323,118 @@ class CallAnalyzer extends NodeVisitorAbstract
     }
 
     /**
-     * For each class C in the hierarchy, for every method M that C does not
-     * override, find the nearest ancestor that actually defines M and register
-     * C::M as a synthetic caller of that ancestor's M in the callIndex.
+     * Inheritance: C::M → P::M (or T::M) when C does not define M itself.
+     * Links go to the direct provider only, so A → B → C chains stay complete
+     * (C::M → B::M → A::M) and an intermediate B::M can be targeted too.
      *
-     * A single-level look at the direct parent misses cases like A → B → C
-     * where A defines M and neither B nor C override it: C::M would never be
-     * linked to A::M because methodIndex[B] does not contain M.
+     * Dispatch: S::M → C::M for every supertype S of C exposing M, when C
+     * defines M (body or trait).
      */
     private function injectInheritanceLinks(): void
     {
-        foreach ($this->parentIndex as $child => $_) {
-            $childMethods = $this->methodIndex[$child] ?? [];
+        $classes = array_keys($this->methodIndex + $this->parentIndex + $this->traitIndex + $this->interfaceIndex);
 
-            foreach ($this->collectInheritedMethods($child) as $method => $definingClass) {
-                if (in_array($method, $childMethods, true)) {
-                    continue;
+        foreach ($classes as $class) {
+            $own = $this->methodIndex[$class] ?? [];
+
+            foreach ($this->traitIndex[$class] ?? [] as $trait) {
+                foreach ($this->methodsOf($trait) as $method) {
+                    if (!in_array($method, $own, true)) {
+                        $this->addInheritedLink("{$class}::{$method}", "{$trait}::{$method}");
+                        $own[] = $method; // trait wins over parent
+                    }
                 }
+            }
 
-                $callee = $definingClass . '::' . $method;
-                $caller = $child . '::' . $method;
+            $parent = $this->parentIndex[$class] ?? null;
+            if ($parent !== null) {
+                foreach ($this->methodsOf($parent) as $method) {
+                    if (!in_array($method, $own, true)) {
+                        $this->addInheritedLink("{$class}::{$method}", "{$parent}::{$method}");
+                    }
+                }
+            }
 
-                if (!in_array($caller, $this->callIndex[$callee] ?? [], true)) {
-                    $this->callIndex[$callee][] = $caller;
-                    $this->inheritedLinks[$caller] = $callee;
-                    $this->callIndexMeta[$callee][$caller][] = [
-                        'caller' => $caller,
-                        'file'   => '[inherited]',
-                        'line'   => 0,
-                    ];
+            if (!$this->polymorphism) {
+                continue;
+            }
+            foreach ($this->supertypesOf($class) as $super) {
+                foreach (array_intersect($own, $this->methodsOf($super)) as $method) {
+                    $this->addLink("{$class}::{$method}", "{$super}::{$method}", '[dispatch]');
+                    $this->dispatchLinks["{$super}::{$method}"][] = "{$class}::{$method}";
                 }
             }
         }
     }
 
-    /**
-     * Walks the ancestor chain of $fqcn and returns, for each method defined
-     * somewhere in that chain, the nearest ancestor that explicitly declares it.
-     *
-     * Example: A defines foo, B extends A without override, C extends B without
-     * override → collectInheritedMethods(C) returns ['foo' => 'A'].
-     * If B had overridden foo, it would return ['foo' => 'B'].
-     *
-     * @return array<string, string>  methodName => definingFQCN
-     */
-    private function collectInheritedMethods(string $fqcn): array
+    private function addInheritedLink(string $caller, string $callee): void
     {
-        $defined  = [];
-        $ancestor = $this->parentIndex[$fqcn] ?? null;
+        $this->addLink($callee, $caller, '[inherited]');
+        $this->inheritedLinks[$caller] = $callee;
+    }
 
-        while ($ancestor !== null) {
-            foreach ($this->methodIndex[$ancestor] ?? [] as $method) {
-                if (!isset($defined[$method])) {
-                    $defined[$method] = $ancestor;
-                }
-            }
-            $ancestor = $this->parentIndex[$ancestor] ?? null;
+    private function addLink(string $callee, string $caller, string $file): void
+    {
+        if (!in_array($caller, $this->callIndex[$callee] ?? [], true)) {
+            $this->callIndex[$callee][] = $caller;
+            $this->callIndexMeta[$callee][$caller][] = ['caller' => $caller, 'file' => $file, 'line' => 0];
+        }
+    }
+
+    /**
+     * Every method a class-like exposes: own, from traits, parents and interfaces.
+     *
+     * @return list<string>
+     */
+    private function methodsOf(string $fqcn, array $seen = []): array
+    {
+        if (isset($seen[$fqcn])) {
+            return [];
+        }
+        $seen[$fqcn] = true;
+
+        $methods = $this->methodIndex[$fqcn] ?? [];
+        $related = [
+            ...$this->traitIndex[$fqcn] ?? [],
+            ...$this->interfaceIndex[$fqcn] ?? [],
+            ...(isset($this->parentIndex[$fqcn]) ? [$this->parentIndex[$fqcn]] : []),
+        ];
+        foreach ($related as $other) {
+            $methods = [...$methods, ...$this->methodsOf($other, $seen)];
         }
 
-        return $defined;
+        return array_values(array_unique($methods));
+    }
+
+    /**
+     * All ancestors and interfaces of a class-like, transitively.
+     *
+     * @return list<string>
+     */
+    private function supertypesOf(string $fqcn): array
+    {
+        if (isset($this->supertypeCache[$fqcn])) {
+            return $this->supertypeCache[$fqcn];
+        }
+
+        $found = [];
+        $queue = [$fqcn];
+
+        while ($queue) {
+            $current = array_shift($queue);
+            $next    = [...$this->interfaceIndex[$current] ?? []];
+            if (isset($this->parentIndex[$current])) {
+                $next[] = $this->parentIndex[$current];
+            }
+            foreach ($next as $super) {
+                if (!isset($found[$super]) && $super !== $fqcn) {
+                    $found[$super] = true;
+                    $queue[]       = $super;
+                }
+            }
+        }
+
+        return $this->supertypeCache[$fqcn] = array_keys($found);
     }
 
     // -- Pass 1b: routes and commands --------------------------------------
@@ -675,14 +771,12 @@ class CallAnalyzer extends NodeVisitorAbstract
 
     /**
      * Injects entry points into callIndex as synthetic nodes.
-     * "[HTTP GET /api/users]" becomes a "caller" of "App\Http\Controllers\UserCtrl::index".
+     * "HTTP::GET /api/users" becomes a "caller" of "App\Http\Controllers\UserCtrl::index".
      */
     private function injectEntryPointsIntoCallIndex(): void
     {
         foreach ($this->entryIndex as $callee => $labels) {
             foreach ($labels as $label) {
-                $caller = $label;
-
                 if (!in_array($label, $this->callIndex[$callee] ?? [], true)) {
                     $this->callIndex[$callee][] = $label;
                     $this->callIndexMeta[$callee][$label][] = [
@@ -699,32 +793,93 @@ class CallAnalyzer extends NodeVisitorAbstract
 
     /**
      * @param string              $node      Current node (callee)
-     * @param list<string>        $pathSoFar Path built so far (target -> root)
+     * @param list<string>        $pathSoFar Path built so far (root -> target)
      * @param array<string, true> $visited   Nodes in the current path (cycle guard)
+     * @param string|null         $receiver  Runtime class of $this, known once a dispatch link
+     *                                       was followed: inheritance links must stay in its hierarchy
      * @param list<list<string>>  $paths     Accumulated results
      */
-    private function dfs(string $node, array $pathSoFar, array $visited, array &$paths): void
+    private function dfs(string $node, array $pathSoFar, array $visited, ?string $receiver, array &$paths): bool
     {
-        $callers = $this->callIndex[$node] ?? [];
+        $nodeClass   = explode('::', $node)[0];
+        $viaDispatch = isset($pathSoFar[1]) && in_array($pathSoFar[1], $this->dispatchLinks[$node] ?? [], true);
 
-        if (empty($callers)) {
-            $paths[] = $pathSoFar;
-            return;
+        $next = [];
+        foreach ($this->callIndex[$node] ?? [] as $caller) {
+            $callerClass = explode('::', $caller)[0];
+
+            if (in_array($node, $this->dispatchLinks[$caller] ?? [], true)) {
+                // Chained dispatch is redundant: every supertype already links straight to the receiver
+                if ($receiver !== null) {
+                    continue;
+                }
+                $next[$caller] = $nodeClass;
+            } elseif (($this->inheritedLinks[$caller] ?? null) === $node) {
+                // e.g. reached A::foo by dispatch from D::foo: sibling B::foo never runs D's code
+                if (!$this->inReceiverHierarchy($callerClass, $receiver)) {
+                    continue;
+                }
+                $next[$caller] = $receiver;
+            } elseif ($callerClass !== $nodeClass && $this->isSubtype($callerClass, $nodeClass)) {
+                // Subclass calling S::m explicitly = parent::m(): static binding, same $this
+                if ($viaDispatch || !$this->inReceiverHierarchy($callerClass, $receiver)) {
+                    continue;
+                }
+                $next[$caller] = $receiver;
+            } else {
+                // Explicit call: $this is still the receiver only inside its own hierarchy
+                $next[$caller] = $receiver !== null && $this->isSubtype($receiver, $callerClass) ? $receiver : null;
+            }
         }
 
-        foreach ($callers as $caller) {
+        $produced = false;
+        foreach ($next as $caller => $callerReceiver) {
             if (isset($visited[$caller])) {
-                $paths[] = array_merge(['[cycle] ' . $caller], $pathSoFar);
+                // Under dispatch, loops come from parent::method() calls, not real recursion
+                if ($callerReceiver === null) {
+                    $paths[]  = array_merge(['[cycle] ' . $caller], $pathSoFar);
+                    $produced = true;
+                }
                 continue;
             }
 
-            $this->dfs(
+            $produced = $this->dfs(
                 $caller,
                 array_merge([$caller], $pathSoFar),
                 $visited + [$caller => true],
+                $callerReceiver,
                 $paths,
-            );
+            ) || $produced;
         }
+
+        // No caller led anywhere: this node is a root, unless it is a synthetic node reached
+        // while following a dispatch that the receiver cannot be invoked through
+        // (an interface method nobody calls, an abstract method of an intermediate class).
+        $noise = $viaDispatch || ($receiver !== null
+            && $this->isSynthetic($node, $pathSoFar[1])
+            && !$this->isSubtype($nodeClass, $receiver));
+        if (!$produced && !$noise) {
+            $paths[]  = $pathSoFar;
+            $produced = true;
+        }
+
+        return $produced;
+    }
+
+    private function isSynthetic(string $caller, string $callee): bool
+    {
+        return ($this->inheritedLinks[$caller] ?? null) === $callee
+            || in_array($callee, $this->dispatchLinks[$caller] ?? [], true);
+    }
+
+    private function inReceiverHierarchy(string $class, ?string $receiver): bool
+    {
+        return $receiver === null || $this->isSubtype($class, $receiver) || $this->isSubtype($receiver, $class);
+    }
+
+    private function isSubtype(string $class, string $super): bool
+    {
+        return $class === $super || in_array($super, $this->supertypesOf($class), true);
     }
 
     // -- NodeVisitorAbstract -----------------------------------------------
@@ -741,17 +896,34 @@ class CallAnalyzer extends NodeVisitorAbstract
             $this->uses[$alias] = $node->name->toString();
         }
 
-        if ($node instanceof Node\Stmt\Class_) {
-            $this->currentClass = $this->qualify($node->name->toString());
-            $this->parentClass  = $node->extends
+        if ($node instanceof Node\Stmt\ClassLike) {
+            $this->classStack[] = [$this->currentClass, $this->parentClass, $this->currentCaller, $this->varTypes];
+
+            // shortcut: anonymous classes share one name per namespace, enough for a call graph
+            $this->currentClass = $this->qualify($node->name?->toString() ?? 'class@anonymous');
+            $this->parentClass  = $node instanceof Node\Stmt\Class_ && $node->extends
                 ? $this->resolveName($node->extends->toString())
                 : null;
+            $this->varTypes     = [];
 
             if ($this->parentClass !== null) {
                 $this->parentIndex[$this->currentClass] = $this->parentClass;
             }
 
-            $this->varTypes = [];
+            $interfaces = match (true) {
+                $node instanceof Node\Stmt\Class_, $node instanceof Node\Stmt\Enum_ => $node->implements,
+                $node instanceof Node\Stmt\Interface_                               => $node->extends,
+                default                                                             => [],
+            };
+            foreach ($interfaces as $name) {
+                $this->interfaceIndex[$this->currentClass][] = $this->resolveName($name->toString());
+            }
+        }
+
+        if ($node instanceof Node\Stmt\TraitUse) {
+            foreach ($node->traits as $name) {
+                $this->traitIndex[$this->currentClass][] = $this->resolveName($name->toString());
+            }
         }
 
         if ($node instanceof Node\Stmt\Property && $node->type instanceof Node\Name) {
@@ -794,9 +966,8 @@ class CallAnalyzer extends NodeVisitorAbstract
 
     public function leaveNode(Node $node): void
     {
-        if ($node instanceof Node\Stmt\Class_) {
-            $this->currentClass = '';
-            $this->parentClass  = null;
+        if ($node instanceof Node\Stmt\ClassLike) {
+            [$this->currentClass, $this->parentClass, $this->currentCaller, $this->varTypes] = array_pop($this->classStack);
         }
         if ($node instanceof ClassMethod || $node instanceof Function_) {
             $this->currentCaller = '';
@@ -864,6 +1035,7 @@ class CallAnalyzer extends NodeVisitorAbstract
         $this->parentClass   = null;
         $this->currentCaller = '';
         $this->varTypes      = [];
+        $this->classStack    = [];
     }
 
     private function isInFilteredNamespace(): bool

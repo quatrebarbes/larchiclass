@@ -10,6 +10,7 @@ namespace Quatrebarbes\Larchiclass\Generators;
  *
  *   $uml = PathUmlGenerator::from($analyzer->paths())
  *       ->withInheritedLinks($analyzer->inheritedLinks())
+ *       ->withDispatchLinks($analyzer->dispatchLinks())
  *       ->withTarget('App\Service\Mailer::send')
  *       ->render();
  */
@@ -21,6 +22,8 @@ class PathUmlGenerator
     private ?string $target        = null;
     /** @var array<string, string> child::method => parent::method */
     private array   $inheritedLinks = [];
+    /** @var array<string, list<string>> supertype::method => [implementation::method] */
+    private array   $dispatchLinks  = [];
 
     /** @param list<list<string>> $paths */
     private function __construct(array $paths)
@@ -44,6 +47,19 @@ class PathUmlGenerator
     {
         $clone                 = clone $this;
         $clone->inheritedLinks = $links;
+        return $clone;
+    }
+
+    /**
+     * Dispatch links from CallAnalyzer::dispatchLinks(): a call typed on a
+     * supertype that may land in an implementation at runtime.
+     *
+     * @param array<string, list<string>> $links
+     */
+    public function withDispatchLinks(array $links): self
+    {
+        $clone                = clone $this;
+        $clone->dispatchLinks = $links;
         return $clone;
     }
 
@@ -103,26 +119,20 @@ class PathUmlGenerator
 
         $lines[] = '';
 
-        // Collect unique edges
+        // Collect unique edges; paths are ordered root -> target
         $edges = [];
         foreach ($this->paths as $path) {
-            $len = count($path);
-            for ($i = 0; $i < $len - 1; $i++) {
-                $to   = $path[$i];
-                $from = $path[$i + 1];
-                // Inherited edge: $from is a known entry of inheritedLinks
-                // and $to is its value (child::m --> parent::m)
-                $isInherited = isset($this->inheritedLinks[$from])
-                    && $this->inheritedLinks[$from] === $to;
-                $key         = $this->alias($from) . '->' . $this->alias($to);
-                $edges[$key] = [$this->alias($from), $this->alias($to), $isInherited];
+            for ($i = 0; $i < count($path) - 1; $i++) {
+                [$caller, $callee] = [$path[$i], $path[$i + 1]];
+                $arrow = match (true) {
+                    ($this->inheritedLinks[$caller] ?? null) === $callee              => '-[dotted]-|>',
+                    in_array($callee, $this->dispatchLinks[$caller] ?? [], true)      => '..>',
+                    default                                                           => '-->',
+                };
+                $edges["{$this->alias($caller)} {$arrow} {$this->alias($callee)}"] = true;
             }
         }
-
-        foreach ($edges as [$callee, $caller, $isInherited]) {
-            $arrow   = $isInherited ? '-[dotted]-|>' : '-->';
-            $lines[] = "{$callee} {$arrow} {$caller}";
-        }
+        array_push($lines, ...array_keys($edges));
 
         $lines[] = '';
         $lines[] = '@enduml';

@@ -18,7 +18,7 @@ composer require quatrebarbes/larchiclass --dev
 
 | Command         | Description                                                                                                            |
 |-----------------|------------------------------------------------------------------------------------------------------------------------|
-| `larchi:caller` | Analyze all the function callers leading to a method & shdescribe the flow into a diagram.                             |
+| `larchi:caller` | Analyze all the function callers leading to a method & describe the flow into a diagram.                             |
 | `larchi:class`  | General-purpose diagram — classes, interfaces, traits, enums. Dependencies resolved from type hints.                   |
 | `larchi:model`  | Eloquent diagram — `$fillable`, `$casts`, `$hidden` properties and relationships (`hasMany`, `belongsTo`, `morphTo`…). |
 
@@ -27,10 +27,13 @@ composer require quatrebarbes/larchiclass --dev
 
 ```bash
 # Default output: larchi-caller.puml
-php artisan larchi:class "App\Domain\Billing::readInvoice"
+php artisan larchi:caller "App\Domain\Billing::readInvoice"
 
 # Custom output file
-php artisan larchi:class "App\Domain\Billing::readInvoice" --output="docs/billing-read-invoice.puml"
+php artisan larchi:caller "App\Domain\Billing::readInvoice" --output="docs/billing-read-invoice.puml"
+
+# Only calls typed exactly on the target's class (no interface / parent dispatch)
+php artisan larchi:caller "App\Domain\Billing::readInvoice" --no-polymorphism
 ```
 
 ### Examples of using `larchi:class`
@@ -73,6 +76,8 @@ php artisan larchi:model --with-related --with-vendors
 
 - All functions/methods that call the target method directly or not
 - The complete chain of callers up to http routes & artisan commands
+- Inheritance at any depth (`-[dotted]-|>`): `extends` chains and traits
+- Polymorphic dispatch (`..>`): calls typed on an interface or a parent class that may land in the target at runtime (disable with `--no-polymorphism`)
 
 ### `larchi:class`
 
