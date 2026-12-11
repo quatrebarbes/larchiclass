@@ -279,4 +279,23 @@ class PathUmlGeneratorTest extends TestCase
         $this->assertStringContainsString('BackgroundColor<<HTTP>>', $output);
         $this->assertStringContainsString('BackgroundColor<<CLI>>', $output);
     }
+
+    public function test_groups_by_namespace_with_slashes_then_class(): void
+    {
+        $output = PathUmlGenerator::from([['HTTP::GET /x', 'App\Http\Ctrl::index', 'App\Domain\Svc::run']])->render();
+
+        $this->assertStringContainsString("package \"App/Http\" {\n  package \"Ctrl\" {\n    rectangle \"index\"", $output);
+        $this->assertStringContainsString("package \"HTTP\" {\n  rectangle \"GET /x\"", $output);
+        $this->assertStringContainsString('set separator none', $output);
+    }
+
+    public function test_labels_keep_the_original_method_case(): void
+    {
+        $output = PathUmlGenerator::from([['App\C::dosave', 'App\A::dosave']])
+            ->withDisplayNames(['App\A::dosave' => 'App\A::doSave'])
+            ->render();
+
+        // A::dosave directly, C::dosave (inherited, no own declaration) by method name
+        $this->assertSame(2, substr_count($output, 'rectangle "doSave"'));
+    }
 }

@@ -37,6 +37,7 @@ class LarchiCallerCommand extends Command
             ->withInheritedLinks($analyzer->inheritedLinks())
             ->withDispatchLinks($analyzer->dispatchLinks())
             ->withTarget($target)
+            ->withDisplayNames($analyzer->displayNames())
             ->render();
         file_put_contents($output, $uml);
         $this->info("✅ Diagram generated: <comment>{$output}</comment>");
