@@ -10,6 +10,8 @@ use PhpParser\Node\Stmt\Function_;
 use PhpParser\NodeTraverser;
 use PhpParser\NodeVisitorAbstract;
 use PhpParser\ParserFactory;
+use Quatrebarbes\Larchiclass\Sources\DiskSourceReader;
+use Quatrebarbes\Larchiclass\Sources\SourceReader;
 
 /**
  * Finds all call paths leading to a target method,
@@ -48,15 +50,21 @@ use PhpParser\ParserFactory;
  *
  *   CallAnalyzer::for('App\Services\UserService', 'createUser')->entryPoints();
  *   // => ["HTTP POST /api/users", "CLI users:import"]
+ *
+ *   // Sources of a git ref instead of the working copy; one index, several targets
+ *   $analyzer = CallAnalyzer::for('', '')->using(new GitSourceReader('origin/main'));
+ *   $analyzer->retarget('App\Services\UserService', 'createUser')->paths();
  */
 class CallAnalyzer extends NodeVisitorAbstract
 {
     // -- Config ------------------------------------------------------------
 
-    private readonly string $targetClass;
-    private readonly string $targetMethod;
+    // Not readonly: retarget() reassigns them on a clone (PHP < 8.3 forbids it)
+    private string $targetClass;
+    private string $targetMethod;
     private ?string $namespaceFilter = null;
     private bool $polymorphism = true;
+    private ?SourceReader $reader = null;
 
     // -- Visitor state (reset per file) ------------------------------------
 
@@ -128,6 +136,12 @@ class CallAnalyzer extends NodeVisitorAbstract
     private array $supertypeCache = [];
 
     /**
+     * Original case of method nodes, for display: "App\Foo::dosave" => "App\Foo::doSave"
+     * @var array<string, string>
+     */
+    private array $displayNames = [];
+
+    /**
      * HTTP/CLI entry points:
      *   FQCN::method => list<string>   (human-readable labels, e.g. "HTTP GET /api/users")
      * @var array<string, list<string>>
@@ -182,6 +196,28 @@ class CallAnalyzer extends NodeVisitorAbstract
         return $clone;
     }
 
+    /** Where the sources are read from (default: the working copy, base_path()). */
+    public function using(SourceReader $reader): self
+    {
+        $clone = clone $this;
+        $clone->reader = $reader;
+        return $clone;
+    }
+
+    /**
+     * Same index, another target: builds the index once (if needed), so
+     * several targets can be analyzed without re-scanning the sources.
+     */
+    public function retarget(string $targetClass, string $targetMethod): self
+    {
+        $this->buildIndex();
+
+        $clone = clone $this;
+        $clone->targetClass  = ltrim($targetClass, '\\');
+        $clone->targetMethod = strtolower($targetMethod);
+        return $clone;
+    }
+
     /** Ignore calls typed on a supertype (interface / parent) that may land in the target at runtime. */
     public function withoutPolymorphism(): self
     {
@@ -230,6 +266,49 @@ class CallAnalyzer extends NodeVisitorAbstract
         }
 
         return $results;
+    }
+
+    /**
+     * Whether $caller calls $callee anywhere in the sources: explicit call,
+     * inheritance, dispatch or entry point (route / command).
+     */
+    public function hasCall(string $caller, string $callee): bool
+    {
+        $this->buildIndex();
+        return in_array($caller, $this->callIndex[$callee] ?? [], true);
+    }
+
+    /**
+     * Methods of the project directly called by $caller (explicit calls only,
+     * no inheritance / dispatch link). Calls to methods the project does not
+     * define (vendor, magic) are left out.
+     *
+     * @return list<string>
+     */
+    public function callees(string $caller): array
+    {
+        $this->buildIndex();
+
+        $callees = [];
+        foreach ($this->callIndexMeta as $callee => $callers) {
+            $explicit = array_filter($callers[$caller] ?? [], fn (array $meta) => !str_starts_with($meta['file'], '['));
+            if ($explicit === [] || !str_contains($callee, '::')) {
+                continue;
+            }
+            [$class, $method] = explode('::', $callee, 2);
+            if (in_array($method, $this->methodsOf($class), true)) {
+                $callees[] = $callee;
+            }
+        }
+
+        return $callees;
+    }
+
+    /** @return array<string, string> node => same node with the method's original case */
+    public function displayNames(): array
+    {
+        $this->buildIndex();
+        return $this->displayNames;
     }
 
     /**
@@ -290,29 +369,17 @@ class CallAnalyzer extends NodeVisitorAbstract
         $this->indexed = true;
 
         // Pass 1: scan all PHP files
-        $parser   = (new ParserFactory())->createForNewestSupportedVersion();
-        $rootDirs = $this->resolveSourceDirs(base_path('composer.json'));
+        $parser = (new ParserFactory())->createForNewestSupportedVersion();
+        $reader = $this->reader();
 
-        foreach ($rootDirs as $dir) {
-            if (!is_dir($dir)) {
-                continue;
-            }
-            $iterator = new \RecursiveIteratorIterator(
-                new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
-            );
-            foreach ($iterator as $file) {
-                /** @var \SplFileInfo $file */
-                if (!$file->isFile() || $file->getExtension() !== 'php') {
-                    continue;
-                }
-                $this->currentFile = $file->getPathname();
-                $this->resetFileState();
+        foreach ($reader->sourceFiles($this->namespaceFilter) as $file) {
+            $this->currentFile = $file;
+            $this->resetFileState();
 
-                $ast       = $parser->parse(file_get_contents($file->getPathname()));
-                $traverser = new NodeTraverser();
-                $traverser->addVisitor($this);
-                $traverser->traverse($ast);
-            }
+            $ast       = $parser->parse($reader->read($file));
+            $traverser = new NodeTraverser();
+            $traverser->addVisitor($this);
+            $traverser->traverse($ast);
         }
 
         // Between passes: inject synthetic inheritance links
@@ -458,15 +525,13 @@ class CallAnalyzer extends NodeVisitorAbstract
      */
     private function scanRouteFiles(): void
     {
-        $routesDir = base_path('routes');
-        if (!is_dir($routesDir)) {
-            return;
-        }
-
         $parser = (new ParserFactory())->createForNewestSupportedVersion();
 
-        foreach (glob($routesDir . '/*.php') as $routeFile) {
-            $ast = $parser->parse(file_get_contents($routeFile));
+        foreach ($this->reader()->phpFiles('routes') as $routeFile) {
+            if (dirname($routeFile) !== 'routes') {
+                continue; // top-level route files only
+            }
+            $ast = $parser->parse($this->reader()->read($routeFile));
 
             $localUses    = [];
             $entryIndex   = &$this->entryIndex;
@@ -653,8 +718,8 @@ class CallAnalyzer extends NodeVisitorAbstract
      */
     private function resolveCommandSignature(string $fqcn): ?string
     {
-        // Strategy 1 — reflection
-        if (class_exists($fqcn)) {
+        // Strategy 1 — reflection (only when the autoloader sees these sources)
+        if ($this->reader()->canAutoload() && class_exists($fqcn)) {
             try {
                 $ref  = new \ReflectionClass($fqcn);
                 $prop = $ref->getProperty('signature');
@@ -685,13 +750,13 @@ class CallAnalyzer extends NodeVisitorAbstract
      */
     private function extractSignatureFromAst(string $fqcn): ?string
     {
-        $file = $this->findFileForClass($fqcn);
-        if ($file === null || !is_readable($file)) {
+        $file = $this->reader()->fileForClass($fqcn);
+        if ($file === null) {
             return null;
         }
 
         $parser = (new ParserFactory())->createForNewestSupportedVersion();
-        $ast    = $parser->parse(file_get_contents($file));
+        $ast    = $parser->parse($this->reader()->read($file));
 
         $signature = null;
         $shortName = class_basename($fqcn);
@@ -738,35 +803,6 @@ class CallAnalyzer extends NodeVisitorAbstract
         $traverser->traverse($ast);
 
         return $signature;
-    }
-
-    /**
-     * Attempts to locate the source file for a FQCN using PSR-4 mappings
-     * from composer.json (heuristic resolution, without the autoloader).
-     */
-    private function findFileForClass(string $fqcn): ?string
-    {
-        $composerJson = base_path('composer.json');
-        $json         = json_decode(file_get_contents($composerJson), true);
-        $baseDir      = dirname($composerJson);
-
-        foreach (['autoload', 'autoload-dev'] as $section) {
-            foreach ($json[$section]['psr-4'] ?? [] as $ns => $paths) {
-                $ns = rtrim($ns, '\\') . '\\';
-                if (!str_starts_with($fqcn . '\\', $ns)) {
-                    continue;
-                }
-                $relative = str_replace('\\', '/', substr($fqcn, strlen($ns)));
-                foreach ((array) $paths as $path) {
-                    $candidate = $baseDir . '/' . rtrim($path, '/') . '/' . $relative . '.php';
-                    if (file_exists($candidate)) {
-                        return $candidate;
-                    }
-                }
-            }
-        }
-
-        return null;
     }
 
     /**
@@ -938,6 +974,7 @@ class CallAnalyzer extends NodeVisitorAbstract
             $this->methodIndex[$this->currentClass][] = $methodName;
 
             $this->currentCaller = $this->currentClass . '::' . $methodName;
+            $this->displayNames[$this->currentCaller] = $this->currentClass . '::' . $node->name->toString();
             $this->collectParamTypes($node->params);
         }
 
@@ -991,41 +1028,12 @@ class CallAnalyzer extends NodeVisitorAbstract
         ];
     }
 
-    // -- PSR-4 source resolution -------------------------------------------
-
-    /** @return string[] */
-    private function resolveSourceDirs(string $composerJson): array
-    {
-        $json    = json_decode(file_get_contents($composerJson), true);
-        $baseDir = dirname($composerJson);
-        $dirs    = [];
-
-        foreach (['autoload', 'autoload-dev'] as $section) {
-            foreach (['psr-4', 'psr-0'] as $standard) {
-                foreach ($json[$section][$standard] ?? [] as $ns => $paths) {
-                    if ($this->namespaceFilter !== null) {
-                        $ns = rtrim($ns, '\\');
-                        if (
-                            !str_starts_with($this->namespaceFilter, $ns)
-                            && !str_starts_with($ns, $this->namespaceFilter)
-                        ) {
-                            continue;
-                        }
-                    }
-                    foreach ((array) $paths as $path) {
-                        $dirs[] = $baseDir . '/' . rtrim($path, '/');
-                    }
-                }
-            }
-            foreach ($json[$section]['classmap'] ?? [] as $path) {
-                $dirs[] = $baseDir . '/' . rtrim($path, '/');
-            }
-        }
-
-        return $dirs;
-    }
-
     // -- Visitor helpers ---------------------------------------------------
+
+    private function reader(): SourceReader
+    {
+        return $this->reader ??= new DiskSourceReader();
+    }
 
     private function resetFileState(): void
     {
